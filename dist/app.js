@@ -341,7 +341,8 @@
 
   function matchMask(target, guess) {
     let mask = 0;
-    if ((target.b & 128) ? Boolean(target.b & guess.b & 127) : target.b === guess.b) mask |= 1;
+    // A Pendulum target shares either component, including Pendulum itself.
+    if ((target.b & 128) ? (target.b & guess.b) : target.b === guess.b) mask |= 1;
     if (target.a === guess.a) mask |= 2;
     if (target.r === guess.r) mask |= 4;
     if (target.nm & guess.nm) mask |= 8;
@@ -374,7 +375,7 @@
       if (log.type !== 'challenge') continue;
       const before = matchedMask;
       matchedMask |= log.strictMask;
-      solved = log.strictMask === 63;
+      solved = log.strictMask === 63 && (log.borderReveal == null || Number(log.borderReveal) === CARDS[log.guess]?.b);
       log.delta = thresholdGain(before, matchedMask, state.config, state.puzzle) + (solved ? solveReward(state.config, state.puzzle) : 0);
       migratedPuzzleScore += log.delta;
     }
@@ -751,7 +752,7 @@
         if(guess<0)throw new Error(`第 ${lineNumber+1} 行找不到挑战卡“${parts[2]}”。`);
         let mask=0;for(const token of (parts[3]||'').split(/[,，/／]+/).map((item)=>item.trim()).filter(Boolean)){const field=fieldAliases.get(token);if(!field)throw new Error(`第 ${lineNumber+1} 行无法识别点亮字段“${token}”。`);mask|=field.bit;}
         const borderReveal=mask&1?parseImportedValue('border',parts[4]):null,numberReveal=mask&8?parseImportedValue('number',parts[5]):null;
-        const strictMask=mask&1&&CARDS[guess].b!==borderReveal?mask&~1:mask,before=next.matchedMask,after=before|strictMask,solved=strictMask===63;
+        const strictMask=mask,before=next.matchedMask,after=before|strictMask,solved=strictMask===63&&borderReveal===CARDS[guess].b;
         let delta=thresholdGain(before,after,next.config,puzzle);if(solved)delta+=solveReward(next.config,puzzle);
         next.matchedMask=after;next.challenges-=1;next.puzzleScore+=delta;next.totalScore+=delta;if(isPremiumPuzzle(puzzle,next.config))next.premiumScore+=delta;else next.progressScore+=delta;next.solved=solved;
         for(const field of FIELDS)if(mask&field.bit)next.known[field.key]={value:field.key==='border'?borderReveal:field.key==='number'?numberReveal:fieldValue(CARDS[guess],field.key),source:'challenge'};
@@ -2029,7 +2030,7 @@
         const weight = observation.weight;
         const mask = matchMask(target, guess);
         let gain = thresholdGain(matchedMask, matchedMask | mask, config, puzzle);
-        if (mask === 63) { gain += solveReward(config, puzzle); solve += weight; }
+        if (isExactAnswer(target, guess)) { gain += solveReward(config, puzzle); solve += weight; }
         const key = mask | ((mask & 1 ? target.b : 0) << 6) | ((mask & 8 ? target.n + 1 : 0) << 14);
         outcomes.set(key, (outcomes.get(key) || 0) + weight);
         points += gain * weight;
