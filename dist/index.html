@@ -57,13 +57,11 @@
     </section>
 
     <aside class="panel recommendation-panel">
-      <div class="section-heading compact"><div><p class="eyebrow">下一步</p><h2>推荐行动</h2></div><select id="recommendMode" class="mode-select" aria-label="推荐模式"><option value="balanced">★ 严格决策</option><option value="points">即时奖励</option><option value="solve">直接通关率</option><option value="info">反馈信息量</option></select></div>
-      <p class="mode-guide" id="modeGuide">统一比较提示与挑战；精确时给出证明，超出规模时显示严格上下界。</p>
+      <div class="section-heading compact"><div><p class="eyebrow">下一步</p><h2>推荐行动 <strong style="font-size:13px;font-weight:800;color:var(--accent)">求解策略已优化，推荐行动可能与旧版不同</strong></h2></div><select id="recommendMode" class="mode-select" aria-label="推荐模式"><option value="1.5" selected>★ 最大 Rényi 熵（α=1.5）</option><option value="2">最小期望剩余（α=2）</option><option value="1">最大信息增益（α=1）</option><option value="balanced">原策略（策略树）</option></select></div>
       <div class="recommendation-card empty-state" id="recommendationCard"><div class="scan-orbit" aria-hidden="true"><i></i><i></i><i></i><span>6</span></div><img id="recommendImage" class="recommend-image" alt="" hidden><div class="recommend-heading"><button id="recommendTitle" class="recommend-title" type="button" disabled>录入初始揭示</button><button id="copyRecommendCard" class="quiet-btn" type="button" hidden>复制卡名</button></div><p id="recommendReason">加入本题已经显示的字段，求解器会筛选候选并计算推荐挑战。</p><div class="recommend-card-stats" id="recommendCardStats" hidden></div></div>
-      <div class="metric-grid"><div><span>期望即时得分</span><strong id="metricPoints">—</strong></div><div><span>本次通关概率</span><strong id="metricSolve">—</strong></div><div><span>信息增益</span><strong id="metricInfo">—</strong></div></div>
+      <div class="metric-grid"><div><span>期望剩余</span><strong id="metricRemaining">—</strong></div><div><span>本次通关概率</span><strong id="metricSolve">—</strong></div><div><span>信息增益</span><strong id="metricInfo">—</strong></div></div>
       <div class="recommend-actions"><button class="calculate-btn" id="calculateBtn" type="button">计算最佳挑战</button><button class="quiet-btn" id="compareRecommendationsBtn" type="button">策略价值对比</button></div>
       <div class="calc-progress" id="calcProgress" hidden><span></span><em>正在比较合法挑战…</em></div><div class="alternatives" id="alternatives"></div>
-      <p class="method-note" id="methodNote">信息熵仅作解释，不再折算成奖励；边界重叠时不会宣称策略已被证明最优。</p>
     </aside>
 
     <section class="panel lower-panel">
@@ -192,6 +190,6 @@
     <figure><img id="imageViewerImage" alt=""><figcaption id="imageViewerCaption"></figcaption></figure>
   </dialog>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="cards-data.js"></script><script src="presets.js"></script><script src="wallpapers.js"></script><script src="solver-core.js"></script><script src="simulation-worker-source.js"></script><script src="app.js"></script>
+  <script src="cards-data.js"></script><script src="presets.js"></script><script src="wallpapers.js"></script><script src="solver-core.js"></script><script src="simulation-worker-source.js"></script><script src="openings.js?v=e2-1"></script><script src="app.js?v=e2-1"></script>
 </body>
 </html>

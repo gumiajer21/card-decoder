@@ -80,7 +80,7 @@
   let lastRecommendations = [];
   let lastQuickMetrics = [];
   let lastAdvice = null;
-  let lastProof = null;
+
   let calculationToken = 0;
   let toastTimer = null;
   let testSession = null;
@@ -469,7 +469,7 @@
     renderRevealControls();
     renderCandidates();
     renderHistory();
-    renderModeGuide();
+
     clearRecommendation();
     saveState();
   }
@@ -869,9 +869,10 @@
     $('#copyRecommendCard').hidden = true;
     $('#copyRecommendCard').dataset.cardIndex = '';
     $('#recommendImage').hidden = true;
+    $('#recommendReason').hidden = false;
     $('#recommendReason').textContent = state.known && Object.keys(state.known).length ? '点击下方按钮，比较当前卡池中的合法挑战。' : '加入本题已经显示的字段，求解器会筛选候选并计算推荐挑战。';
     $('#recommendCardStats').hidden = true;
-    $('#metricPoints').textContent = '—';
+    $('#metricRemaining').textContent = '—';
     $('#metricSolve').textContent = '—';
     $('#metricInfo').textContent = '—';
     $('#alternatives').innerHTML = '';
@@ -1144,7 +1145,7 @@
     button.disabled = true;
     if (!lastQuickMetrics.length) {
       progress.textContent = '正在准备与严格推荐一致的后续行动集合…';
-      await calculateRecommendations();
+      await calculateRecommendations(true);
       if (token !== comparisonCalculationToken) return;
     }
     const alreadyGuessed = new Set(state.logs.filter((log) => log.type === 'challenge').map((log) => log.guess));
@@ -1256,20 +1257,136 @@
     toast(solvedNow ? `本题完成，获得 ${delta} 分。` : delta ? `记录成功，本次获得 ${delta} 分。` : '记录成功，候选集已更新。');
   }
 
-  async function calculateRecommendations() {
+  function poolId(cards){
+   let h=2166136261;
+   for(const c of cards)for(const x of [c.b,c.a,c.r,c.n,c.nm,c.atk,c.def,c.wm])h=Math.imul(h^(x|0),16777619);
+   return h>>>0;
+  }
+
+  function openingRow(cards,ids,mask,guessed,alpha,book) {
+    if(!book || !alpha || guessed.size || ids.length<2 || !mask || (mask & (mask-1)))return null;
+    const field=['b','a','r','n','atk','def'][Math.log2(mask)];
+    const row=book.rows[mask+':'+cards[ids[0]][field]];
+    if(!row?.[alpha] || !Number.isFinite(row.h))return null;
+    return {indices:row[alpha][0],hint:row.h,challenge:row[alpha][1]};
+  }
+  const openingBook = window.DECODER_OPENINGS?.id===poolId(CARDS) ? window.DECODER_OPENINGS : null;
+
+  function feedbackScorer(alpha) {
+    const masses = new Float64Array(1 << 19);
+    const keys = [];
+    return {
+      add(mask, target, weight) {
+        const key = mask | ((mask & 1 ? target.b : 0) << 6) | ((mask & 8 ? target.n : 0) << 14);
+        if (!masses[key]) keys.push(key);
+        masses[key] += weight;
+      },
+      finish() {
+        let cost = 0;
+        for (const key of keys) {
+          const n = masses[key];
+          // Shannon limit: minimizing Σ n log₂ n maximizes feedback entropy.
+          cost += alpha === 1 ? n * Math.log2(n) : alpha === 1.5 ? n * Math.sqrt(n) : n * n;
+          masses[key] = 0;
+        }
+        keys.length = 0;
+        return cost;
+      }
+    };
+  }
+
+  function compareFeedback(a, b) {
+    const delta = a.cost - b.cost;
+    return Math.abs(delta) > 1e-7 ? delta : b.solve - a.solve || a.index - b.index;
+  }
+
+  function feedbackPick(cards, weights, universe, candidates, guessed, scorer, match) {
+    const eligible = new Set(candidates);
+    let best;
+    for (const index of universe) {
+      if (guessed.has(index)) continue;
+      for (const t of candidates) scorer.add(match(cards[t], cards[index]), cards[t], weights[t]);
+      const item = { index, cost: scorer.finish(), solve: eligible.has(index) ? weights[index] : 0 };
+      if (!best || compareFeedback(item, best) < 0) best = item;
+    }
+    return best.index;
+  }
+
+  function treeChallenge(result, compare) {
+    if (result?.action?.type === 'challenge') return result.action.index;
+    let best;
+    for (const row of result?.rootActionValues || []) {
+      if (row.action.type === 'challenge' && (!best || compare(row.value, best.value) > 0)) best = row;
+    }
+    return best?.action.index;
+  }
+
+  // E2 uses order 1.5 to compare the selected challenge with a random hint,
+  // regardless of the ranking used to select that card.
+  function e2Hint(cards, weights, ids, mask, hints, challenges, remaining, index, match, opening) {
+    if (ids.length <= 1 || mask === 63 || hints <= 0 || challenges <= 0) return false;
+    const free = challenges - remaining;
+    if (free <= 0) return true;
+    if (opening) return opening.hint + 1e-9 < Math.sqrt(hints/free)*opening.challenge;
+    const unknown = ['b','a','r','n','atk','def'].filter((_,i)=>!(mask & (1<<i)));
+    const guess = cards[index];
+    const total = ids.reduce((s,i)=>s+weights[i],0);
+    function power(field) {
+      const bins = new Map();
+      for (const i of ids) {
+        const t = cards[i];
+        const m = field ? 0 : match(t,guess);
+        const key = field ? t[field] : m | ((m&1?t.b:0)<<6) | ((m&8?t.n:0)<<14);
+        bins.set(key,(bins.get(key)||0)+weights[i]);
+      }
+      let sum=0;
+      for (const n of bins.values()) sum+=n*Math.sqrt(n);
+      return sum/total;
+    }
+    const h = unknown.reduce((s,f)=>s+power(f),0)/unknown.length;
+    return h*h + 1e-9 < Math.sqrt(hints/free)*power(null)**2;
+  }
+
+  function workerDecision(cards,weights,universe,candidates,knownMask,matchedMask,guessed,hints,challenges,puzzle,config,diagnostics,cache,strategy) {
+    const alpha=Number(strategy);
+    const opening=openingRow(cards,candidates,knownMask,guessed,alpha,workerBook);
+    let index=candidates[0];
+    if(opening) {index=opening.indices[0];diagnostics.cacheHits++;}
+    else if (candidates.length>1 && alpha) {
+      const key=alpha+'|'+candidates.join(',')+'|'+[...guessed].join(',');
+      if (cache.has(key)) { index=cache.get(key); diagnostics.cacheHits++; }
+      else {
+        diagnostics.solverCalls++;
+        index=feedbackPick(cards,weights,universe,candidates,guessed,workerScorer??=feedbackScorer(alpha),matchMask);
+        cache.set(key,index);
+        if(cache.size>4000) cache.delete(cache.keys().next().value);
+      }
+    } else if (candidates.length>1) {
+      const tree=decision(cards,weights,universe,candidates,knownMask,matchedMask,guessed,hints,challenges,puzzle,config,diagnostics,cache);
+      index=treeChallenge(tree,compare)??index;
+    }
+    const use=e2Hint(cards,weights,candidates,knownMask,hints,challenges,config.puzzles-puzzle+1,index,matchMask,opening);
+    return {action:use?{type:'hint'}:{type:'challenge',index}};
+  }
+
+  async function calculateRecommendations(fullScan = false) {
     if (!candidateCache.length || state.challenges <= 0 || state.solved) return null;
+    if (!testSession && !state.initialUsed && !confirm('尚未录入初始揭示，是否继续计算？')) return null;
     const token = ++calculationToken;
     const button = $('#calculateBtn');
     button.disabled = true;
     button.textContent = '计算中…';
     $('#calcProgress').hidden = false;
     $('#alternatives').innerHTML = '';
-    const mode = $('#recommendMode').value;
+    const alpha = Number($('#recommendMode').value) || 0;
     const candidates = [...candidateCache];
+    const scorer = alpha && candidates.length > 1 ? feedbackScorer(alpha) : null;
     const total = candidateMass(candidates);
     const alreadyGuessed = new Set(state.logs.filter((log) => log.type === 'challenge').map((log) => log.guess));
-    const actions = [];
-    for (let i = 0; i < CARDS.length; i += 1) if (weightOf(CARDS[i]) > 0 && !alreadyGuessed.has(i)) actions.push(i);
+    const knownMask=FIELDS.reduce((m,f)=>state.known[f.key]?m|f.bit:m,0);
+    const opening=fullScan===true || state.pool!=='md' ? null : openingRow(CARDS,candidates,knownMask,alreadyGuessed,alpha,openingBook);
+    const actions = opening ? opening.indices : [];
+    if (!opening) for (let i = 0; i < CARDS.length; i += 1) if (weightOf(CARDS[i]) > 0 && !alreadyGuessed.has(i)) actions.push(i);
     const oldMask = state.matchedMask;
     const oldCount = popcount(oldMask);
     const quick = [];
@@ -1286,6 +1403,7 @@
         const target = CARDS[targetIndex];
         const weight = weightOf(target);
         const mask = matchMask(target, guess);
+        scorer?.add(mask, target, weight);
         const strictMask = strictMatchMask(target, guess);
         const newMask = oldMask | strictMask;
         let gain = thresholdGain(oldMask, newMask);
@@ -1303,29 +1421,25 @@
       const solve = solveMass / total;
       const newMatches = newMatchesSum / total;
       const infoApprox = bitMass.reduce((sum, mass) => sum + binaryEntropy(mass / total), 0);
-      let score = points;
-      if (mode === 'points') score = points + solve * .001;
-      if (mode === 'solve') score = solve * 1000 + points;
-      if (mode === 'info') score = infoApprox + solve * .001;
-      quick.push({ index: guessIndex, points, solve, newMatches, infoApprox, score });
+      quick.push({ index: guessIndex, points, solve, newMatches, infoApprox, cost: scorer?.finish() });
       if (actionPos % 80 === 0) {
         $('#calcProgress em').textContent = `正在比较合法挑战… ${Math.round(actionPos / actions.length * 70)}%`;
         await nextFrame();
       }
     }
 
-    quick.sort((a, b) => mode === 'balanced' ? compareObjectiveVectors(actionObjectiveVector(b), actionObjectiveVector(a)) : b.score - a.score);
-    lastQuickMetrics = quick;
+    quick.sort((a, b) => compareObjectiveVectors(actionObjectiveVector(b), actionObjectiveVector(a)));
+    lastQuickMetrics = opening ? [] : quick;
     // Always refine the most likely direct candidate guesses. In the old version, a certain
     // answer could fall outside the 300-card information shortlist when all remaining rewards
     // were already earned, which caused the reported one-candidate failure.
-    const finalists = quick.slice(0, Math.min(300, quick.length));
+    const finalists = scorer ? [...quick].sort(compareFeedback).slice(0, 6) : quick.slice(0, 300);
     const finalistIds = new Set(finalists.map((item) => item.index));
     const directCandidates = [...candidates]
       .sort((left, right) => weightOf(CARDS[right]) - weightOf(CARDS[left]))
       .slice(0, 40);
     const quickByIndex = new Map(quick.map((item) => [item.index, item]));
-    for (const index of directCandidates) {
+    for (const index of scorer ? [] : directCandidates) {
       if (finalistIds.has(index)) continue;
       const item = quickByIndex.get(index);
       if (item) { finalists.push(item); finalistIds.add(index); }
@@ -1351,24 +1465,22 @@
       }
       item.info = entropy;
       item.remaining = expectedRemaining;
-      if (mode === 'balanced') item.score = item.points;
-      if (mode === 'info') item.score = entropy + item.solve * .001;
+      if (token !== calculationToken) return;
       if (position % 30 === 0) {
-        $('#calcProgress em').textContent = `正在精算反馈分支… ${70 + Math.round(position / finalists.length * 30)}%`;
+        $('#calcProgress em').textContent = `正在计算推荐… ${70 + Math.round(position / finalists.length * 30)}%`;
         await nextFrame();
       }
     }
-    finalists.sort((a, b) => mode === 'balanced' ? compareObjectiveVectors(actionObjectiveVector(b), actionObjectiveVector(a)) : b.score - a.score);
-    const exactDecision = mode === 'balanced' ? tryExactBellman(candidates, alreadyGuessed) : null;
-    const restrictedDecision = mode === 'balanced' && !exactDecision
-      ? tryRestrictedPolicy(candidates, alreadyGuessed, quick) : null;
-    const policyDecision = exactDecision || restrictedDecision;
-    lastProof = policyDecision || (mode === 'balanced' ? boundedCertificate(quick) : null);
-    if (policyDecision?.action?.type === 'challenge') {
-      let exactItem = finalists.find((item) => item.index === policyDecision.action.index);
+    if (token !== calculationToken) return;
+    const policyDecision = !alpha && candidates.length>1
+      ? tryExactBellman(candidates, alreadyGuessed) || tryRestrictedPolicy(candidates, alreadyGuessed, quick)
+      : null;
+    const treeIndex=treeChallenge(policyDecision,compareObjectiveVectors);
+    if (treeIndex != null) {
+      let exactItem = finalists.find((item) => item.index === treeIndex);
       if (!exactItem) {
-        exactItem = quickByIndex.get(policyDecision.action.index);
-        if (exactItem) { exactItem.info = exactItem.infoApprox; finalists.push(exactItem); }
+        exactItem = quickByIndex.get(treeIndex);
+        if (exactItem) { Object.assign(exactItem, evaluateChallengeAction(exactItem.index, candidates)); finalists.push(exactItem); }
       }
       if (exactItem) {
         finalists.splice(finalists.indexOf(exactItem), 1);
@@ -1377,37 +1489,15 @@
     }
     lastRecommendations = finalists.slice(0, 6);
     if (token !== calculationToken) return;
-    const advice = policyDecision
-      ? { use: policyDecision.action.type === 'hint', entropy: expectedHintEntropy(candidates, total), strict: true, proven: Boolean(policyDecision.proven), method: policyDecision.method, value: policyDecision.value, expandedStates: policyDecision.expandedStates, depth: policyDecision.depth, actionCount:policyDecision.actionCount || policyDecision.rootActionValues?.length || 0 }
-      : hintAdvice(candidates, total, lastRecommendations[0], mode);
-    if (policyDecision?.action?.type === 'challenge') {
-      const candidateSet = new Set(candidates);
-      const tiedCandidates = [...new Set((policyDecision.optimalActions || []).filter((action) => action.type === 'challenge' && candidateSet.has(action.index)).map((action) => action.index))];
-      if (tiedCandidates.length > 1) advice.equivalentChoices = tiedCandidates;
-    }
-    if (restrictedDecision) advice.reason = `提示与挑战已进入同一棵深度 ${restrictedDecision.depth} 的自适应策略树，并在完全猜中分支计入剩余题目的资源续值。已展开 ${restrictedDecision.expandedStates.toLocaleString('zh-CN')} 个状态；这是跨题近似值，尚未证明全局最优。`;
-    if (mode === 'balanced' && !policyDecision && lastProof) {
-      Object.assign(advice, lastProof);
-      advice.reason = lastProof.proven
-        ? `深度 ${lastProof.depth} 的分支定界已证明当前挑战最优；共检查 ${lastProof.totalBranches.toLocaleString('zh-CN')} 个行动分支，剪除 ${lastProof.pruned.toLocaleString('zh-CN')} 个。`
-        : `已检查 ${lastProof.totalBranches.toLocaleString('zh-CN')} 个行动分支；深度 ${lastProof.depth} 的可行下界与理论上界仍重叠，因此只报告当前下界最优行动，不宣称全局最优。`;
-    }
+    const mask=FIELDS.reduce((m,f)=>state.known[f.key]?m|f.bit:m,0);
+    const use=e2Hint(CARDS,CARDS.map(c=>weightOf(c)),candidates,mask,state.hints,state.challenges,
+      state.config.puzzles-state.puzzle+1,lastRecommendations[0].index,matchMask,opening);
+    const advice = { use, ...expectedHintMetrics(candidates, total) };
     renderRecommendation(lastRecommendations, advice);
     $('#calcProgress').hidden = true;
     button.disabled = false;
     button.textContent = '重新计算';
     return recommendationSummary();
-  }
-
-  function weightedCandidateEntropy(candidates, pool = state.pool) {
-    const total = candidates.reduce((sum, index) => sum + (pool === 'md' ? CARDS[index].wm : CARDS[index].wa), 0);
-    if (total <= 0) return 0;
-    let entropy = 0;
-    for (const index of candidates) {
-      const probability = (pool === 'md' ? CARDS[index].wm : CARDS[index].wa) / total;
-      entropy -= probability * Math.log2(probability);
-    }
-    return entropy;
   }
 
   function actionObjectiveVector(item) {
@@ -1422,37 +1512,10 @@
     return 0;
   }
 
-  function boundedCertificate(actions) {
-    const globalUpper = window.DecoderSolver?.stateUpperBound({ config: state.config, puzzle: state.puzzle, challenges: state.challenges })
-      || [1, state.config.puzzles - state.puzzle + 1, Infinity];
-    const branches = actions.map((item) => ({ item, lower: actionObjectiveVector(item) }));
-    branches.sort((a, b) => compareObjectiveVectors(b.lower, a.lower));
-    const best = branches[0];
-    const challengeExact = state.challenges <= 1;
-    const hintPossible = state.hints > 0 && FIELDS.some((field) => !state.known[field.key]);
-    let pruned = 0;
-    let proven = Boolean(best);
-    for (let index = 1; index < branches.length; index += 1) {
-      const upper = challengeExact ? branches[index].lower : globalUpper;
-      if (compareObjectiveVectors(best.lower, upper) >= 0) pruned += 1;
-      else proven = false;
-    }
-    if (hintPossible) proven = false;
-    return {
-      method: 'branch-and-bound',
-      proven,
-      lower: best?.lower || [0, 0, 0],
-      upper: proven ? best.lower : globalUpper,
-      pruned,
-      totalBranches: branches.length + (hintPossible ? 1 : 0),
-      depth: 1,
-    };
-  }
-
-  function expectedHintEntropy(candidates, total) {
+  function expectedHintMetrics(candidates, total) {
     const unknown = FIELDS.filter((field) => !state.known[field.key]);
-    if (!unknown.length || total <= 0) return 0;
-    let entropySum = 0;
+    if (!unknown.length || total <= 0) return { entropy: 0, remaining: total };
+    let entropySum = 0, remainingSum = 0;
     for (const field of unknown) {
       const outcomes = new Map();
       for (const index of candidates) {
@@ -1462,9 +1525,10 @@
       for (const outcomeMass of outcomes.values()) {
         const probability = outcomeMass / total;
         entropySum -= probability * Math.log2(probability);
+        remainingSum += probability * outcomeMass;
       }
     }
-    return entropySum / unknown.length;
+    return { entropy: entropySum / unknown.length, remaining: remainingSum / unknown.length };
   }
 
   function exactActionRepresentatives(candidates, alreadyGuessed) {
@@ -1539,69 +1603,6 @@
     return null;
   }
 
-  function decideHintUsage({ candidateGroups, targetEntropy, hintEntropy, bestSolve, bestInfo, hints, remainingPuzzles, challenges, premium, mode }) {
-    const effectiveCandidates = 2 ** targetEntropy;
-    const hintBudget = hints / Math.max(1, remainingPuzzles);
-    const challengeBudget = challenges / Math.max(1, remainingPuzzles);
-    const futurePuzzles = Math.max(0, remainingPuzzles - 1);
-    const futureReserve = Math.min(hints, futurePuzzles);
-    const spendableHints = Math.max(0, hints - futureReserve);
-    const lastPuzzle = futurePuzzles === 0;
-    const result = { use: false, effectiveCandidates, hintBudget, challengeBudget, futureReserve, spendableHints, lastPuzzle };
-    // Kept only for the three single-metric analysis views. Strict mode never calls these
-    // empirical thresholds; large strict states return a certified-but-unresolved interval.
-    if (mode === 'balanced') return { ...result, strict: true, proven: false };
-    if (hints <= 0 || targetEntropy <= 0 || mode === 'points') return result;
-
-    // Before the final puzzle, direct guesses dominate random hints for very small candidate sets.
-    // On the final puzzle a useful hint has no future opportunity cost, so leftover hints are spent.
-    if (!lastPuzzle && (candidateGroups <= 3 || effectiveCandidates <= 3.1)) return result;
-    const relativeInformation = bestInfo > 0 ? hintEntropy / bestInfo : hintEntropy;
-    const informative = lastPuzzle
-      ? hintEntropy >= .05
-      : hintEntropy >= .6 && (hintEntropy >= 1.5 || relativeInformation >= .28);
-    if (!informative) return result;
-
-    const lowDirectSolve = bestSolve < (lastPuzzle ? .92 : .48);
-    const challengePressure = challengeBudget < 3.1;
-    const canSpendNow = spendableHints > 0 || (challengePressure && hints > 0);
-    if (mode === 'info') result.use = canSpendNow && (lastPuzzle || hintEntropy >= bestInfo * .72);
-    else if (mode === 'solve') result.use = canSpendNow && lowDirectSolve && (lastPuzzle || challengePressure);
-    else result.use = canSpendNow && lowDirectSolve && (lastPuzzle || challengePressure || spendableHints > 0 || premium);
-    return result;
-  }
-
-  function hintAdvice(candidates, total, best, mode) {
-    const unknown = FIELDS.filter((field) => !state.known[field.key]);
-    const entropy = unknown.length && state.hints > 0 ? expectedHintEntropy(candidates, total) : 0;
-    if (mode === 'balanced') return {
-      use: false,
-      entropy,
-      strict: true,
-      proven: false,
-      lower: actionObjectiveVector(best),
-      upper: lastProof?.upper,
-      reason: '自适应策略树超过本次计算预算，提示与挑战的价值边界仍重叠；当前显示即时可行下界，不把信息熵折算为奖励，也不声称全局最优。',
-    };
-    if (!unknown.length || state.hints <= 0) return { use: false, entropy: 0 };
-    const remainingQuestions = Math.max(1, state.config.puzzles + 1 - state.puzzle);
-    const hintsUsed = state.logs.filter((log) => log.type === 'reveal' && log.source === 'hint').length;
-    const targetEntropy = weightedCandidateEntropy(candidates);
-    const decision = decideHintUsage({
-      candidateGroups: candidates.length,
-      targetEntropy,
-      hintEntropy: entropy,
-      bestSolve: best?.solve || 0,
-      bestInfo: best?.info || 0,
-      hints: state.hints,
-      remainingPuzzles: remainingQuestions,
-      challenges: state.challenges,
-      premium: isPremiumPuzzle(),
-      mode,
-    });
-    return { ...decision, entropy, unknown: unknown.length, targetEntropy, hintsUsed };
-  }
-
   function renderRecommendation(recommendations, hint) {
     const best = recommendations[0];
     if (!best) return;
@@ -1618,53 +1619,21 @@
     $('#copyRecommendCard').dataset.cardIndex = recommendHint || chooseAny ? '' : String(best.index);
     if (chooseAny) { const image=$('#recommendImage'); image.hidden=false; image.src='card-back.png'; image.dataset.zoomable='false'; }
     else setCardImage($('#recommendImage'), card, !recommendHint);
-    $('#recommendReason').textContent = chooseAny
-      ? `这些候选在当前策略树中的词典序价值完全相同：${equivalentChoices.slice(0,6).map((index)=>CARDS[index].name).join('、')}${equivalentChoices.length>6?'等':''}。任选一张都不会改变模型期望；请在下方自行选择，求解器不替你随机指定。`
-      : hint.strict
-      ? hint.proven
-        ? hint.method === 'exact-bellman'
-          ? recommendHint
-            ? `完整 Bellman 穷举证明：先使用提示的词典序价值更高。本次提示预计产生 ${hint.entropy.toFixed(2)} 比特信息，但信息熵没有参与奖励计算。`
-            : `完整 Bellman 穷举证明：当前应挑战“${card.name}”。已展开 ${Number(hint.expandedStates || 0).toLocaleString('zh-CN')} 个状态。`
-          : hint.reason
-        : hint.reason
-      : recommendHint
-        ? `${hint.lastPuzzle ? '这是最后一题，剩余提示已没有保留价值' : `为后续题预留 ${hint.futureReserve} 次后，当前仍有 ${hint.spendableHints} 次可主动使用`}；本次随机提示预计带来 ${hint.entropy.toFixed(2)} 比特信息。录入后请重新计算。若直接挑战，首选“${card.name}”。`
-        : recommendationReason(best);
+    $('#recommendReason').hidden = true;
     const stats = $('#recommendCardStats');
-    stats.hidden = false;
-    stats.innerHTML = hint.strict
-      ? `<span>${hint.proven ? '已证明最优' : '当前可行下界'}</span><span>${hint.method === 'exact-bellman' ? '精确 Bellman' : hint.method === 'restricted-horizon' ? `深度${hint.depth}策略树` : '分支定界'}</span><span>候选组 ${candidateCache.length}</span><span>提示信息 ${hint.entropy.toFixed(2)} bit</span>`
-      : recommendHint
-      ? `<span>剩余提示 ${state.hints}</span><span>后续预留 ${hint.futureReserve}</span><span>当前可支配 ${hint.spendableHints}</span><span>有效候选约 ${hint.effectiveCandidates.toFixed(1)}</span>`
-      : `<span>${escapeHtml(formatBorder(card.b))}</span><span>${escapeHtml(DATA.labels.attribute[card.a] || card.a)}</span><span>${escapeHtml(DATA.labels.race[card.r] || card.r)}</span><span>${card.n}</span><span>${formatStat(card.atk)}／${formatStat(card.def)}</span>`;
-    $('#metricPoints').textContent = recommendHint ? '0.00' : best.points.toFixed(2);
+    stats.hidden = recommendHint || chooseAny;
+    stats.innerHTML = stats.hidden ? '' : `<span>候选组 ${candidateCache.length}</span><span>预计新增相符 ${best.newMatches.toFixed(2)} 项</span>`;
+    $('#metricRemaining').textContent = formatRemaining(recommendHint ? hint.remaining : best.remaining);
     $('#metricSolve').textContent = recommendHint ? '0%' : formatPercent(best.solve);
     $('#metricInfo').textContent = `${(recommendHint ? hint.entropy : best.info).toFixed(2)} bit`;
     $('#alternatives').innerHTML = chooseAny
       ? equivalentChoices.slice(0,8).map((index,offset)=>`<button class="alternative" type="button" data-recommend-index="${index}"><div class="alternative-title"><b>=</b><span>${escapeHtml(CARDS[index].name)}</span></div><div class="alternative-metrics"><span><small>关系</small>并列最优</span><span><small>操作</small>点击选择</span></div></button>`).join('')
-      : recommendations.slice(recommendHint ? 0 : 1, recommendHint ? 3 : 4).map((item, offset) => `<button class="alternative" type="button" data-recommend-index="${item.index}"><div class="alternative-title"><b>${offset + 1}</b><span>${escapeHtml(CARDS[item.index].name)}</span></div><div class="alternative-metrics">${item.policyValue ? `<span><small>策略解题</small>${item.policyValue[0].toFixed(4)}</span><span><small>策略相符</small>${item.policyValue[1].toFixed(3)}</span><span><small>策略行动</small>${(-item.policyValue[2]).toFixed(3)}</span>` : `<span><small>期望</small>${item.points.toFixed(2)}</span><span><small>通关</small>${formatPercent(item.solve)}</span><span><small>信息</small>${item.info.toFixed(2)} bit</span>`}</div></button>`).join('');
-    $('#methodNote').textContent = hint.method === 'restricted-horizon'
-      ? `当前为受限深度自适应策略树：提示与挑战使用相同递归和终止规则；结果是合法可行策略，不等于全局最优证明。`
-      : `严格模式按预期解题数、首次相符项数、负行动数作词典序比较；信息熵只用于解释。`;
+      : recommendations.slice(recommendHint ? 0 : 1, recommendHint ? 3 : 4).map((item, offset) => `<button class="alternative" type="button" data-recommend-index="${item.index}"><div class="alternative-title"><b>${offset + 1}</b><span>${escapeHtml(CARDS[item.index].name)}</span></div><div class="alternative-metrics">${item.policyValue ? `<span><small>策略解题</small>${item.policyValue[0].toFixed(4)}</span><span><small>策略相符</small>${item.policyValue[1].toFixed(3)}</span><span><small>策略行动</small>${(-item.policyValue[2]).toFixed(3)}</span>` : `<span><small>期望剩余</small>${formatRemaining(item.remaining)}</span><span><small>通关</small>${formatPercent(item.solve)}</span><span><small>信息</small>${item.info.toFixed(2)} bit</span>`}</div></button>`).join('');
   }
 
-  function recommendationReason(item) {
-    const mode = $('#recommendMode').value;
-    if (mode === 'points') return `它在当前奖励门槛下的即时得分最高，期望约 ${item.points.toFixed(2)} 分。`;
-    if (mode === 'solve') return `它与当前候选六项全部相符的概率最高，约为 ${formatPercent(item.solve)}。`;
-    if (mode === 'info') return `它预计带来 ${item.info.toFixed(2)} 比特信息，最能均匀分割当前候选。`;
-    return `它在即时奖励、${formatPercent(item.solve)} 的本次通关概率和 ${item.info.toFixed(2)} 比特信息增益之间取得当前最高综合值。`;
-  }
 
-  function renderModeGuide() {
-    const guides = {
-      balanced: '默认：按预期解题数、首次相符项数、负行动数作词典序比较；提示与挑战进入同一策略树。',
-      points: '分析视图：只比较下一次挑战的即时奖励，不参与严格综合决策。',
-      solve: '分析视图：只比较这一猜直接通关的概率，不代表全活动最优。',
-      info: '分析视图：只比较反馈信息量；信息熵不会在严格决策中折算为奖励。',
-    };
-    $('#modeGuide').textContent = guides[$('#recommendMode').value];
+  function formatRemaining(value) {
+    return value.toFixed(value < 10 ? 2 : 1) + ' 张';
   }
 
   function binaryEntropy(probability) {
@@ -2194,6 +2163,13 @@
     return {type:finished?(cancelled?'cancelled':'complete'):'progress',completed:results.length,total,current:parts.find((part)=>part?.current&&part.type==='progress')?.current,workers,summary:{count:results.length,meanSolved,solvedLow:Math.max(0,meanSolved-margin),solvedHigh:Math.min(config.puzzles,meanSolved+margin),p10:percentile(solvedValues,.1),p50:percentile(solvedValues,.5),p90:percentile(solvedValues,.9),completion:p,completionLow:Math.max(0,center-wm),completionHigh:Math.min(1,center+wm),matchedItems:average('matchedItems'),hintsUsed:average('hintsUsed'),challengesUsed:average('challengesUsed'),distribution:Array.from({length:config.puzzles+1},(_,solved)=>({solved,count:results.filter((item)=>item.solved===solved).length})).filter((item)=>item.count),diagnostics,elapsed:(performance.now()-simulationStartedAt)/1000}};
   }
 
+  function instrumentSimulationWorkerSource(source) {
+    const program=source.replace('const rec=decision(cards,weights,universe,candidates,knownMask,matchedMask,guessed,hints,challenges,puzzle,config,diagnostics,cache)', 'const rec=workerDecision(cards,weights,universe,candidates,knownMask,matchedMask,guessed,hints,challenges,puzzle,config,diagnostics,cache,strategy)')
+      .replace('const {cards,config,pool,rounds}=data,',"const {cards,config,pool,rounds}=data;strategy=data.strategy;workerBook=pool==='md'?data.book:null;const ");
+    if(!program.includes('const rec=workerDecision('))throw Error('挑战策略加载失败');
+    return program+'\nlet workerScorer,workerBook,strategy;\n'+[openingRow,feedbackScorer,compareFeedback,feedbackPick,treeChallenge,e2Hint,workerDecision].join('\n');
+  }
+
   function renderSimulationSnapshot(snapshot) {
     const { summary, current, completed = 0, total = 1, type } = snapshot;
     if (!summary) return;
@@ -2235,7 +2211,7 @@
       $('#simulationResults').innerHTML='<div class="empty-inline">后台线程资源没有加载，请重新解压完整程序后再试。</div>';
       return;
     }
-    simulationWorkerUrl=URL.createObjectURL(new Blob([window.SIMULATION_WORKER_SOURCE],{type:'text/javascript'}));
+    simulationWorkerUrl=URL.createObjectURL(new Blob([instrumentSimulationWorkerSource(window.SIMULATION_WORKER_SOURCE)],{type:'text/javascript'}));
     const compactCards=CARDS.map(({b,a,r,n,nm,atk,def,wm,wa})=>({b,a,r,n,nm,atk,def,wm,wa}));
     const parts=Array.from({length:parallel},()=>null);
     simulationWorkers=Array.from({length:parallel},(_,index)=>{
@@ -2251,7 +2227,7 @@
         }
       };
       worker.onerror=(event)=>{parts[index]={type:'error',results:parts[index]?.results||[],diagnostics:parts[index]?.diagnostics||{},message:event.message};worker.terminate();};
-      worker.postMessage({type:'start',cards:compactCards,config,pool,rounds:workerRounds});
+      worker.postMessage({type:'start',strategy:$('#recommendMode').value,book:openingBook,cards:compactCards,config,pool,rounds:workerRounds});
       return {worker,rounds:workerRounds};
     });
   }
@@ -2292,7 +2268,7 @@
       if (!seeds.length && selectedGuess == null) { toast('请先计算推荐，或在挑战区选择一张卡。'); return; }
       openChallengeComparison(seeds.length ? seeds : [selectedGuess]);
     });
-    $('#recommendMode').addEventListener('change', () => { renderModeGuide(); clearRecommendation(); calculateRecommendations(); });
+    $('#recommendMode').addEventListener('change', () => {  clearRecommendation(); calculateRecommendations(); });
     $('#recommendTitle').addEventListener('click', () => {
       const index = Number($('#recommendTitle').dataset.cardIndex);
       if (!Number.isInteger(index)) return;
@@ -2566,7 +2542,7 @@
   }
 
   bindEvents();
-  renderModeGuide();
+
   render();
   startWallpaperCycle();
   registerWebMcpTools();
