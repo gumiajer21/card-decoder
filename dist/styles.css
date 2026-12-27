@@ -191,6 +191,9 @@ select:focus, input:focus { border-color: var(--sky); box-shadow: 0 0 0 3px rgba
 .feedback-toggle.is-on { border-color: rgba(94,234,212,.42); color: var(--text); background: rgba(20,184,166,.1); }
 .feedback-toggle.is-on::before { content: "✓"; display: grid; place-items: center; border-color: var(--cyan); background: var(--cyan); color: #04131a; font-weight: 900; }
 .feedback-toggle small { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .66rem; color: var(--muted); }
+.feedback-toggle em { grid-column: 2; font-style: normal; font-size: .62rem; line-height: 1.2; color: var(--muted); }
+.feedback-toggle.is-locked { cursor: default; border-style: dashed; }
+.feedback-toggle.is-locked.is-on em { color: var(--cyan); }
 .feedback-conflict { position:sticky; z-index:40; top:-1px; margin:0 0 12px; padding:15px 17px; border:2px solid rgba(255,130,150,.78); border-radius:11px; color:#fff; background:#a80f3a; box-shadow:0 14px 36px rgba(90,8,32,.48); font-size:1rem; font-weight:850; line-height:1.55; text-align:center; }
 .pendulum-check { display:flex!important; align-items:flex-start; gap:10px; padding:10px; border:1px solid rgba(248,212,119,.35); border-radius:9px; background:rgba(248,212,119,.07); }
 .pendulum-check[hidden] { display:none!important; }
