@@ -6,6 +6,13 @@ const { matchMask, strictMatchMask, isExactAnswer, solveExact, solveRestrictedHo
 const effect = { b: 2, a: 1, r: 1, n: 4, nm: 1 << 4, atk: 1000, def: 1000 };
 const effectPendulum = { ...effect, b: 2 | 128 };
 const normalPendulum = { ...effect, b: 1 | 128 };
+const fusionPendulum = { ...effect, b: 132 };
+for (const b of [129,130,132,136,144,192,4]) {
+  const guess = { ...effect, b };
+  assert.equal(matchMask(fusionPendulum, guess), 63);
+  assert.equal(isExactAnswer(fusionPendulum, guess), b === 132);
+}
+assert.equal(matchMask(fusionPendulum, { ...effect, b: 8 }), 62);
 
 assert.equal(matchMask(effectPendulum, effect), 63, '目标为灵摆卡时，命中组成边框应点亮边框字段');
 assert.equal(matchMask(effect, effectPendulum), 62, '目标为非灵摆卡时，组合边框不应反向匹配');
