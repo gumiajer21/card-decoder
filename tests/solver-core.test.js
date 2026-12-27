@@ -5,6 +5,7 @@ const { matchMask, strictMatchMask, isExactAnswer, solveExact, solveRestrictedHo
 
 const effect = { b: 2, a: 1, r: 1, n: 4, nm: 1 << 4, atk: 1000, def: 1000 };
 const effectPendulum = { ...effect, b: 2 | 128 };
+const normalPendulum = { ...effect, b: 1 | 128 };
 const fusionPendulum = { ...effect, b: 132 };
 for (const b of [129,130,132,136,144,192,4]) {
   const guess = { ...effect, b };
@@ -15,6 +16,8 @@ assert.equal(matchMask(fusionPendulum, { ...effect, b: 8 }), 62);
 
 assert.equal(matchMask(effectPendulum, effect), 63, '目标为灵摆卡时，命中组成边框应点亮边框字段');
 assert.equal(matchMask(effect, effectPendulum), 62, '目标为非灵摆卡时，组合边框不应反向匹配');
+assert.equal(matchMask(normalPendulum, effectPendulum), 63, '目标为灵摆卡时，双方共享灵摆组成边框也应点亮边框字段');
+assert.equal(isExactAnswer(normalPendulum, effectPendulum), false, '通常/灵摆挑战效果/灵摆虽点亮边框也不能直接通关');
 assert.equal(strictMatchMask(effectPendulum, effect), 63, '六项点亮应保留六项相符收益');
 assert.equal(isExactAnswer(effectPendulum, effect), false, '完整边框不同不能判定通关');
 assert.equal(isExactAnswer(effectPendulum, effectPendulum), true, '完整边框一致时应判定通关');

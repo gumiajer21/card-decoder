@@ -984,18 +984,52 @@
     renderTestMode();
   }
 
+  function knownFieldOutcome(field, guess) {
+    const entry = state.known && state.known[field.key];
+    if (!entry) return null;
+    const value = Number(entry.value);
+    if (field.key === 'border') return (value & 128) ? Boolean(value & guess.b) : value === guess.b;
+    if (field.key === 'attribute') return value === guess.a;
+    if (field.key === 'race') return value === guess.r;
+    if (field.key === 'number') return value === guess.n;
+    if (field.key === 'attack') return value === guess.atk;
+    return value === guess.def;
+  }
+
+  function knownFeedbackMask(guess) {
+    return FIELDS.reduce((mask, field) => knownFieldOutcome(field, guess) === true ? mask | field.bit : mask, 0);
+  }
+
+  function knownFieldsMask() {
+    return FIELDS.reduce((mask, field) => state.known && state.known[field.key] ? mask | field.bit : mask, 0);
+  }
+
+  function resolveFeedbackMask(guess) {
+    const locked = knownFieldsMask();
+    return (feedbackMask & ~locked) | knownFeedbackMask(guess);
+  }
+
   function renderFeedback() {
     if (selectedGuess == null) return;
     const guess = CARDS[selectedGuess];
-    $('#feedbackGrid').innerHTML = FIELDS.map((field) => `<button class="feedback-toggle${feedbackMask & field.bit ? ' is-on' : ''}" type="button" data-feedback-bit="${field.bit}"><span>${field.label}</span><small>${escapeHtml(formatValue(field.key, fieldValue(guess, field.key)))}</small></button>`).join('');
-    const borderOn = Boolean(feedbackMask & 1);
-    const numberOn = Boolean(feedbackMask & 8);
+    const mask = resolveFeedbackMask(guess);
+    const locked = knownFieldsMask();
+    $('#feedbackGrid').innerHTML = FIELDS.map((field) => {
+      const forced = knownFieldOutcome(field, guess);
+      const isLocked = forced !== null;
+      const on = Boolean(mask & field.bit);
+      const status = isLocked ? `<em>${on ? '已知相符，必点亮' : '已知不符，不点亮'}</em>` : '';
+      return `<button class="feedback-toggle${on ? ' is-on' : ''}${isLocked ? ' is-locked' : ''}" type="button" data-feedback-bit="${field.bit}"${isLocked ? ' disabled aria-disabled="true"' : ''}><span>${field.label}</span><small>${escapeHtml(formatValue(field.key, fieldValue(guess, field.key)))}</small>${status}</button>`;
+    }).join('');
+    const borderOn = Boolean(mask & 1);
+    const numberOn = Boolean(mask & 8);
     $('#feedbackConflict').hidden = true;
     $('#specialReveals').hidden = !(borderOn || numberOn);
     $('#borderRevealWrap').hidden = !borderOn;
     $('#numberRevealWrap').hidden = !numberOn;
-    if (borderOn) { populateBorderRevealChoices(); $('#feedbackNote').textContent = '请选择游戏画面实际揭示的完整目标边框。'; }
-    else $('#feedbackNote').textContent = '勾选游戏中亮起的项目；测试和小游戏模式会自动生成判定。';
+    const lockedNote = locked ? ' 带“已知”的字段已按当前线索锁定。' : '';
+    if (borderOn) { populateBorderRevealChoices(); $('#feedbackNote').textContent = `请选择游戏画面实际揭示的完整目标边框。${lockedNote}`; }
+    else $('#feedbackNote').textContent = `勾选游戏中亮起的项目；测试和小游戏模式会自动生成判定。${lockedNote}`;
     if (numberOn) populateSpecialReveal('number');
   }
 
@@ -1203,8 +1237,8 @@
     if (selectedGuess == null) { toast('请先选择挑战卡。'); return; }
     if (state.challenges <= 0) { toast('挑战库存不足。'); return; }
     if (testSession) { autoJudgeChallenge(); return; }
-    feedbackMask = 0;
-    borderRevealValue = null;
+    feedbackMask = knownFeedbackMask(CARDS[selectedGuess]);
+    borderRevealValue = state.known.border && (feedbackMask & 1) ? Number(state.known.border.value) : null;
     renderFeedback();
     $('#feedbackDialog').showModal();
   }
@@ -1214,22 +1248,24 @@
     if (state.challenges <= 0) { toast('挑战库存不足。'); return; }
     if (state.logs.some((log) => log.type === 'challenge' && log.guess === selectedGuess)) { toast('同题重复挑战这张卡不会扣次数，也不会留下记录。'); return; }
     const guess = CARDS[selectedGuess];
-    const borderReveal = feedbackMask & 1 ? borderRevealValue : null;
-    if ((feedbackMask & 1) && borderReveal == null) { toast('请选择游戏揭示的完整目标边框。'); return; }
-    const numberReveal = feedbackMask & 8 ? Number($('#numberReveal').value) : null;
-    if ((feedbackMask & 8) && Number.isNaN(numberReveal)) { toast('请录入目标显示的等级／阶级／连接值。'); return; }
+    const locked = knownFieldsMask();
+    const feedbackMaskResolved = (feedbackMask & ~locked) | knownFeedbackMask(guess);
+    const borderReveal = feedbackMaskResolved & 1 ? (state.known.border ? Number(state.known.border.value) : borderRevealValue) : null;
+    if ((feedbackMaskResolved & 1) && borderReveal == null) { toast('请选择游戏揭示的完整目标边框。'); return; }
+    const numberReveal = feedbackMaskResolved & 8 ? (state.known.number ? Number(state.known.number.value) : Number($('#numberReveal').value)) : null;
+    if ((feedbackMaskResolved & 8) && Number.isNaN(numberReveal)) { toast('请录入目标显示的等级／阶级／连接值。'); return; }
     const trial = clone(state);
-    trial.logs.push({ type: 'challenge', guess: selectedGuess, mask: feedbackMask, borderReveal, numberReveal });
+    trial.logs.push({ type: 'challenge', guess: selectedGuess, mask: feedbackMaskResolved, borderReveal, numberReveal });
     if (!candidateIndices(trial).length) {
       const alert = $('#feedbackConflict');
-      alert.textContent = '这组反馈与当前卡池矛盾：请检查点亮项目、完整目标边框及等级／阶级／连接值。';
+      alert.textContent = `这组反馈与当前卡池矛盾：请检查点亮项目、完整目标边框及等级／阶级／连接值。${locked ? '带“已知”的字段由当前线索锁定，不能改选。' : ''}`;
       alert.hidden = false;
       alert.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       return;
     }
 
     pushUndo();
-    const strictMask = feedbackMask;
+    const strictMask = feedbackMaskResolved;
     const newMask = state.matchedMask | strictMask;
     let delta = thresholdGain(state.matchedMask, newMask);
     const solvedNow = strictMask === 63 && borderReveal === guess.b;
@@ -1242,13 +1278,13 @@
     else state.progressScore += delta;
     if (solvedNow) state.solved = true;
     for (const field of FIELDS) {
-      if (!(feedbackMask & field.bit)) continue;
+      if (!(feedbackMaskResolved & field.bit)) continue;
       let value = fieldValue(guess, field.key);
       if (field.key === 'border') value = borderReveal;
       if (field.key === 'number') value = numberReveal;
       state.known[field.key] = { value, source: 'challenge' };
     }
-    const log = { type: 'challenge', guess: selectedGuess, mask: feedbackMask, strictMask, borderReveal, numberReveal, delta, time: timeLabel() };
+    const log = { type: 'challenge', guess: selectedGuess, mask: feedbackMaskResolved, strictMask, borderReveal, numberReveal, delta, time: timeLabel() };
     state.logs.push(log);
     appendHistory(log);
     if ($('#feedbackDialog').open) $('#feedbackDialog').close();
@@ -2251,9 +2287,10 @@
     });
     $('#feedbackGrid').addEventListener('click', (event) => {
       const button = event.target.closest('[data-feedback-bit]');
-      if (!button) return;
+      if (!button || button.disabled) return;
       const bit = Number(button.dataset.feedbackBit);
-      feedbackMask ^= bit;
+      if (knownFieldsMask() & bit) return;
+      feedbackMask = resolveFeedbackMask(CARDS[selectedGuess]) ^ bit;
       if (bit === 1) borderRevealValue = null;
       renderFeedback();
     });
